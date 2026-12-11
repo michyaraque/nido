@@ -76,36 +76,141 @@ pub async fn archive_chore(State(db): State<Db>, h: HeaderMap, Path(id): Path<i6
     back(&month(&c, Some(&f.month))?, Some("tasks"), "chore_archived")
 }
 
-#[derive(Deserialize)]
-pub struct LogF {
+/// Form fields of a log: `day`, `month` and `user_id` once per person who did it.
+struct LogForm {
     day: Option<String>,
-    user_id: Option<i64>,
     month: String,
+    people: Vec<i64>,
 }
 
-pub async fn log_chore(State(db): State<Db>, h: HeaderMap, Path(id): Path<i64>, F(f): F<LogF>) -> R {
+fn log_form(pairs: Vec<(String, String)>) -> LogForm {
+    let mut f = LogForm { day: None, month: String::new(), people: Vec::new() };
+    for (k, val) in pairs {
+        match k.as_str() {
+            "day" => f.day = Some(val).filter(|d| d.len() == 10),
+            "month" => f.month = val,
+            "user_id" => f.people.extend(val.parse::<i64>().ok()),
+            _ => {}
+        }
+    }
+    f
+}
+
+/// People of the house among `ids`, each once, in the order given.
+fn house_people(c: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
+    let mut out = Vec::new();
+    for &id in ids {
+        if !out.contains(&id) && c.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [id], |r| r.get::<_, bool>(0))? {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// One row per person, so each one's count and "last done by" keep working; rows done together
+/// share `joint`. Returns the id of the first row, or None if the chore does not exist.
+fn log_people(c: &Connection, chore: i64, day: &str, people: &[i64]) -> rusqlite::Result<Option<i64>> {
+    let mut ids = Vec::new();
+    for &u in people {
+        if c.execute("INSERT INTO chore_logs(chore_id,user_id,day) SELECT id,?2,?3 FROM chores WHERE id=?1", params![chore, u, day])? == 0 {
+            return Ok(None);
+        }
+        ids.push(c.last_insert_rowid());
+    }
+    link(c, &ids)?;
+    Ok(ids.first().copied())
+}
+
+fn link(c: &Connection, ids: &[i64]) -> rusqlite::Result<()> {
+    let joint = if ids.len() > 1 { ids.iter().min().copied() } else { None };
+    for id in ids {
+        c.execute("UPDATE chore_logs SET joint=?2 WHERE id=?1", params![id, joint])?;
+    }
+    Ok(())
+}
+
+/// The rows of the group `id` belongs to: (id, user).
+fn group(c: &Connection, id: i64) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let joint: Option<Option<i64>> = c.query_row("SELECT joint FROM chore_logs WHERE id=?1", [id], |r| r.get(0)).optional()?;
+    match joint {
+        None => Ok(Vec::new()),
+        Some(None) => Ok(vec![(id, c.query_row("SELECT user_id FROM chore_logs WHERE id=?1", [id], |r| r.get(0))?)]),
+        Some(Some(j)) => c.prepare("SELECT id,user_id FROM chore_logs WHERE joint=?1 ORDER BY id")?.query_map([j], |r| Ok((r.get(0)?, r.get(1)?)))?.collect(),
+    }
+}
+
+/// Changes who did a logged chore and on which day, keeping the rows of the people who stay.
+fn regroup(c: &Connection, id: i64, day: &str, people: &[i64]) -> rusqlite::Result<bool> {
+    let rows = group(c, id)?;
+    let Some(&(first, _)) = rows.first() else { return Ok(false) };
+    let chore: i64 = c.query_row("SELECT chore_id FROM chore_logs WHERE id=?1", [first], |r| r.get(0))?;
+    let tx = c.unchecked_transaction()?;
+    let mut kept: Vec<i64> = rows.iter().filter(|(_, u)| people.contains(u)).map(|(i, _)| *i).collect();
+    for &u in people.iter().filter(|u| !rows.iter().any(|(_, r)| r == *u)) {
+        tx.execute("INSERT INTO chore_logs(chore_id,user_id,day) VALUES(?1,?2,?3)", params![chore, u, day])?;
+        kept.push(tx.last_insert_rowid());
+    }
+    let anchor = kept.iter().min().copied().unwrap_or(first);
+    for (gone, _) in rows.iter().filter(|(_, u)| !people.contains(u)) {
+        // A plan marked done through this row stays done.
+        tx.execute("UPDATE chore_plans SET log_id=?2 WHERE log_id=?1", params![gone, anchor])?;
+        tx.execute("DELETE FROM chore_logs WHERE id=?1", [gone])?;
+    }
+    for k in &kept {
+        tx.execute("UPDATE chore_logs SET day=?2 WHERE id=?1", params![k, day])?;
+    }
+    link(&tx, &kept)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+fn valid_day(c: &Connection, day: Option<&str>) -> rusqlite::Result<Option<String>> {
+    match day {
+        Some(d) => c.query_row("SELECT date(?1)", [d], |r| r.get(0)),
+        None => Ok(None),
+    }
+}
+
+pub async fn log_chore(State(db): State<Db>, h: HeaderMap, Path(id): Path<i64>, F(pairs): F<Vec<(String, String)>>) -> R {
     let c = lock(&db);
     let me = require_user!(c, h);
-    let day: String = match f.day.as_deref().filter(|d| d.len() == 10) {
-        Some(d) => c.query_row("SELECT date(?1)", [d], |r| r.get::<_, Option<String>>(0))?.unwrap_or(today(&c)?),
+    let f = log_form(pairs);
+    let day = match valid_day(&c, f.day.as_deref())? {
+        Some(d) => d,
         None => today(&c)?,
     };
-    let who = match f.user_id {
-        Some(u) if c.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE id=?1)", [u], |r| r.get::<_, bool>(0))? => u,
-        _ => me.id,
-    };
-    c.execute("INSERT INTO chore_logs(chore_id,user_id,day) SELECT id,?2,?3 FROM chores WHERE id=?1", params![id, who, day])?;
+    let mut people = house_people(&c, &f.people)?;
+    if people.is_empty() {
+        people.push(me.id);
+    }
+    log_people(&c, id, &day, &people)?;
     let m = month(&c, Some(&f.month))?;
     let ok = if f.day.is_some() { "chore_logged_day" } else { "chore_logged" };
     Ok(Redirect::to(&format!("/?month={m}&tab=tasks&day={day}&ok={ok}")).into_response())
 }
 
-pub async fn delete_log(State(db): State<Db>, h: HeaderMap, Path(id): Path<i64>, F(f): F<LogF>) -> R {
+pub async fn update_log(State(db): State<Db>, h: HeaderMap, Path(id): Path<i64>, F(pairs): F<Vec<(String, String)>>) -> R {
     let c = lock(&db);
     require_user!(c, h);
-    c.execute("DELETE FROM chore_logs WHERE id=?1", [id])?;
+    let f = log_form(pairs);
+    let people = house_people(&c, &f.people)?;
+    if people.is_empty() {
+        return bad("Marca al menos a una persona.");
+    }
+    let Some(day) = valid_day(&c, f.day.as_deref())? else { return bad("Revisa la fecha.") };
+    regroup(&c, id, &day, &people)?;
+    to_tasks(&month(&c, Some(&f.month))?, &day, "log_updated")
+}
+
+pub async fn delete_log(State(db): State<Db>, h: HeaderMap, Path(id): Path<i64>, F(pairs): F<Vec<(String, String)>>) -> R {
+    let c = lock(&db);
+    require_user!(c, h);
+    let f = log_form(pairs);
+    for (row, _) in group(&c, id)? {
+        c.execute("DELETE FROM chore_logs WHERE id=?1", [row])?;
+    }
     let m = month(&c, Some(&f.month))?;
-    let day = f.day.filter(|d| d.len() == 10).map(|d| format!("&day={d}")).unwrap_or_default();
+    let day = f.day.map(|d| format!("&day={d}")).unwrap_or_default();
     Ok(Redirect::to(&format!("/?month={m}&tab=tasks{day}&ok=log_deleted")).into_response())
 }
 
@@ -187,4 +292,51 @@ pub async fn delete_plan(State(db): State<Db>, h: HeaderMap, Path(id): Path<i64>
     require_user!(c, h);
     c.execute("DELETE FROM chore_plans WHERE id=?1", [id])?;
     plan_back(&c, &f, "plan_deleted")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn house() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        migrate(&c);
+        c.execute("INSERT INTO users(id,name,pass,token) VALUES(1,'Ana','x','a'),(2,'Leo','x','b'),(3,'Eva','x','c')", []).unwrap();
+        c.execute("INSERT INTO chores(id,name,icon,color) VALUES(7,'Fregar','sparkles','#2f6bff')", []).unwrap();
+        c
+    }
+
+    fn people(c: &Connection, id: i64) -> Vec<i64> {
+        let mut p: Vec<i64> = group(c, id).unwrap().into_iter().map(|(_, u)| u).collect();
+        p.sort();
+        p
+    }
+
+    #[test]
+    fn done_together_and_changed() {
+        let c = house();
+        let solo = log_people(&c, 7, "2026-12-01", &[1]).unwrap().unwrap();
+        assert_eq!(c.query_row("SELECT joint FROM chore_logs WHERE id=?1", [solo], |r| r.get::<_, Option<i64>>(0)).unwrap(), None);
+        assert_eq!(log_people(&c, 99, "2026-12-01", &[1]).unwrap(), None);
+
+        let both = log_people(&c, 7, "2026-12-02", &[1, 2]).unwrap().unwrap();
+        assert_eq!(people(&c, both), [1, 2]);
+        c.execute("INSERT INTO chore_plans(chore_id,day,log_id) VALUES(7,'2026-12-02',?1)", [both]).unwrap();
+
+        // Ana leaves, Eva joins, and it moves a day: the plan it closed stays closed.
+        assert!(regroup(&c, both, "2026-12-03", &[2, 3]).unwrap());
+        let left = group(&c, both + 1).unwrap();
+        assert_eq!(people(&c, left[0].0), [2, 3]);
+        let plan: Option<i64> = c.query_row("SELECT log_id FROM chore_plans", [], |r| r.get(0)).unwrap();
+        assert_eq!(plan, Some(left[0].0));
+        let days: i64 = c.query_row("SELECT COUNT(*) FROM chore_logs WHERE day='2026-12-03'", [], |r| r.get(0)).unwrap();
+        assert_eq!(days, 2);
+
+        // Down to one person it is no longer joint; a solo log can gain people.
+        assert!(regroup(&c, left[0].0, "2026-12-03", &[3]).unwrap());
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM chore_logs WHERE joint IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        assert!(regroup(&c, solo, "2026-12-01", &[1, 3]).unwrap());
+        assert_eq!(people(&c, solo), [1, 3]);
+        assert!(!regroup(&c, 999, "2026-12-01", &[1]).unwrap());
+    }
 }

@@ -21,7 +21,7 @@ Nido is a household app (expenses, shopping, chores, bills…) that runs on mode
 These apply to the core and to every plugin. When a core rule breaks a standard, fix it in the core (and write it here) instead of working around it in one screen.
 
 - **Mobile first.** Design at 375 px, then let wider screens show more. One page scroll: no boxes with their own scroll inside the page.
-- **Long lists fold** behind a button that says what it reveals ("Ver 6 más"): about 4 rows on a phone, 8 on wider screens. Secondary rows of cards slide sideways on a phone with `scroll-snap` and a peek of the next card. Done items fold away; pending ones stay in sight.
+- **Long lists fold** behind a button that says what it reveals ("Ver 6 más"): about 4 rows on a phone, 8 on wider screens. In the core, wrap the list in `ui::fold` (the last rows shown fade out). Secondary rows of cards slide sideways on a phone with `scroll-snap` and a peek of the next card. Done items fold away; pending ones stay in sight.
 - **Show detail where it belongs, when it is needed.** Information about one item (a plugin's stored data, a technical detail) lives on that item and appears only when the person acts on it or asks for it (a dialog, a "Ver más"). Never gather per-item details into a separate table or summary card for all items.
 - **Nothing people must find scrolls sideways.** Section tabs and main actions all fit on a 375 px screen, or become a visible list with a summary per row (Mascotas: "Todo de Luca"). In Baymard's tests 27–43 % of people missed tabs hidden off-screen. Sideways scrolling is only for secondary card rows.
 - **Card grids with uneven content flow in columns** (`columns: 2 360px` plus `break-inside: avoid`), not rows: rows either stretch cards (empty space inside) or leave gaps between them. No blank space inside a card to match a neighbour.
@@ -55,6 +55,7 @@ Nido runs on low-power devices with little RAM and often slow storage (an SD car
 
 - Split modules by responsibility before they pass ~500 lines (see `plugins/pets/src/view/`: `mod.rs` shared pieces, one module per screen or section, `rows.rs` for rows several sections reuse).
 - Named structs instead of tuples with more than three fields.
+- **Style a component's own parts with `>`**, not a descendant selector: `.chip-radio span` once styled an avatar inside a chip as a second chip.
 - **Before adding a CSS class to the core, grep `assets/css` and `src` for it.** Core classes are global: a launcher tile named `.app` once overrode the page grid (`.app` in `layout.css`) and broke the desktop layout. Give new core components a specific name (`.launcher-item`, not `.app`); plugins always prefix theirs (`pt-`, `rc-`…).
 - Errors shown to people are plain Spanish and say what to do; the technical cause goes to the log.
 - `cargo clippy` clean, no new warnings. The repository does not use `cargo fmt`; keep the surrounding style.

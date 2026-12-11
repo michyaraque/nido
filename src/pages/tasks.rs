@@ -22,6 +22,42 @@ fn ago(days: i64) -> String {
     }
 }
 
+/// "Ana", "Ana y Luis", "Ana, Luis y Marta".
+fn names(v: &View, ids: &[i64]) -> String {
+    let n: Vec<&str> = ids.iter().map(|u| if *u == v.me.id { "tú" } else { v.name_of(*u) }).collect();
+    let mut out = match n.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} y {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    if let Some(f) = out.get(..1) {
+        out = f.to_uppercase() + &out[1..];
+    }
+    out
+}
+
+/// A day's logs with the ones done together kept as one entry, in the order they were logged.
+fn together<'a>(logs: &[&'a Log]) -> Vec<Vec<&'a Log>> {
+    let mut out: Vec<Vec<&Log>> = Vec::new();
+    for l in logs {
+        match out.iter_mut().find(|g| l.joint.is_some() && g[0].joint == l.joint) {
+            Some(g) => g.push(l),
+            None => out.push(vec![l]),
+        }
+    }
+    out
+}
+
+fn people_pick(v: &View, checked: &[i64]) -> Markup {
+    html! {
+        div.chips.who-pick {
+            @for u in &v.users {
+                label.chip-radio { input type="checkbox" name="user_id" value=(u.id) checked[checked.contains(&u.id)]; span { (v.avatar(u.id)) (u.name) } }
+            }
+        }
+    }
+}
+
 fn chore_form(v: &View, c: Option<&Chore>) -> Markup {
     let action = c.map(|c| format!("/chores/{}", c.id)).unwrap_or_else(|| "/chores".into());
     let icon_now = c.map(|c| c.icon.as_str()).unwrap_or(ICONS[0].0);
@@ -109,7 +145,7 @@ fn chore_row(v: &View, c: &Chore) -> Markup {
                 span.row-title { (c.name) }
                 span.row-sub {
                     @if done { (pill("ok", None, "Hecha hoy")) } @else { (pill(tone, None, &text)) }
-                    @if let (Some(u), Some(d)) = (c.last_user, c.days_since) { span.muted { (v.name_of(u)) ", " (ago(d)) } }
+                    @if let (false, Some(d)) = (c.last_users.is_empty(), c.days_since) { span.muted { (names(v, &c.last_users)) ", " (ago(d)) } }
                 }
             }
             details.menu {
@@ -205,14 +241,16 @@ fn calendar(v: &View) -> Markup {
             @for _ in 0..v.first_weekday { span.cal-pad {} }
             @for d in 1..=v.ndays {
                 @let date = format!("{}-{d:02}", v.m);
-                @let logs: Vec<&Log> = v.logs.iter().filter(|l| l.day == date).collect();
+                @let logs = together(&v.logs.iter().filter(|l| l.day == date).collect::<Vec<_>>());
                 a.cal-day.today[date == v.today].sel[v.day.as_deref() == Some(date.as_str())]
                     href={ (v.link("tasks")) "&day=" (date) "#day" }
                     aria-label={ (d) " · " (logs.len()) " tareas" } {
                     span.cal-n { (d) }
                     span.cal-dots {
-                        @for l in logs.iter().take(4) {
-                            span class={ "cal-dot u" (user_idx(l.user_id)) } style={ "--c:" (l.color) } title={ (l.name) " · " (v.name_of(l.user_id)) } { (icon(&l.icon)) }
+                        @for g in logs.iter().take(4) {
+                            @let who: Vec<i64> = g.iter().map(|l| l.user_id).collect();
+                            span class={ "cal-dot" @if who.len() > 1 { " joint" } @else { " u" (user_idx(who[0])) } } style={ "--c:" (g[0].color) }
+                                title={ (g[0].name) " · " (names(v, &who)) } { (icon(&g[0].icon)) }
                         }
                         @for p in v.plans.iter().filter(|p| p.day == date).take(3) {
                             span class={ "cal-dot plan" @if let Some(u) = p.assignee { " assigned u" (user_idx(u)) } } style={ "--c:" (p.color) }
@@ -227,7 +265,7 @@ fn calendar(v: &View) -> Markup {
 }
 
 fn day_panel(v: &View, day: &str) -> Markup {
-    let logs: Vec<&Log> = v.logs.iter().filter(|l| l.day == day).collect();
+    let logs = together(&v.logs.iter().filter(|l| l.day == day).collect::<Vec<_>>());
     let planned: Vec<&Plan> = v.plans.iter().filter(|p| p.day == day).collect();
     let weekday = (v.first_weekday + day[8..].parse::<i64>().unwrap_or(1) - 1) % 7;
     let names = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"];
@@ -244,17 +282,7 @@ fn day_panel(v: &View, day: &str) -> Markup {
             }
             @if logs.is_empty() && planned.is_empty() { p.hint { "Nada apuntado este día" } }
             ul.rows.compact {
-                @for l in &logs {
-                    li.row {
-                        span.tile.sm style={ "--c:" (l.color) } { (icon(&l.icon)) }
-                        span.row-main { span.row-title { (l.name) } span.row-sub { span.who-chip { (v.avatar(l.user_id)) (v.name_of(l.user_id)) } } }
-                        form.inline method="post" action={ "/chores/logs/" (l.id) "/delete" } {
-                            (v.ctx())
-                            input type="hidden" name="day" value=(day);
-                            button.icon-btn aria-label={ "Borrar «" (l.name) "» de este día" } { (icon("x")) }
-                        }
-                    }
-                }
+                @for g in &logs { (log_row(v, g, day)) }
                 @for p in &planned { (plan_row(v, p, false)) }
             }
             @if !v.chores.is_empty() {
@@ -266,15 +294,12 @@ fn day_panel(v: &View, day: &str) -> Markup {
                             div.pop {
                                 @if past {
                                     p.pop-title { "¿Quién hizo «" (c.name) "»?" }
-                                    div.who {
-                                        @for u in &v.users {
-                                            form.inline method="post" action={ "/chores/" (c.id) "/log" } {
-                                                (v.ctx())
-                                                input type="hidden" name="day" value=(day);
-                                                input type="hidden" name="user_id" value=(u.id);
-                                                button.btn.outline { (v.avatar(u.id)) (u.name) }
-                                            }
-                                        }
+                                    form method="post" action={ "/chores/" (c.id) "/log" } {
+                                        (v.ctx())
+                                        input type="hidden" name="day" value=(day);
+                                        (people_pick(v, &[v.me.id]))
+                                        @if v.users.len() > 1 { p.hint { "Marca a varios si la hicisteis juntos" } }
+                                        button.btn.primary.sm.top { (icon("check")) "Apuntar" }
                                     }
                                 }
                                 @if future {
@@ -298,6 +323,50 @@ fn day_panel(v: &View, day: &str) -> Markup {
                                     p.hint { "«Cualquiera» la deja libre para que la coja quien pueda" }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn log_row(v: &View, g: &[&Log], day: &str) -> Markup {
+    let l = g[0];
+    let who: Vec<i64> = g.iter().map(|l| l.user_id).collect();
+    let id = format!("log-{}", l.id);
+    html! {
+        li.row {
+            span.tile.sm style={ "--c:" (l.color) } { (icon(&l.icon)) }
+            a.row-main href={ "#" (id) } {
+                span.row-title { (l.name) }
+                span.row-sub { @for u in &who { span.who-chip { (v.avatar(*u)) (v.name_of(*u)) } } }
+            }
+            a.icon-btn href={ "#" (id) } aria-label={ "Editar «" (l.name) "» de este día" } { (icon("pencil")) }
+            div.modal id=(id) role="dialog" aria-modal="true" aria-labelledby={ (id) "-t" } {
+                a.scrim href="#_" aria-label="Cerrar" tabindex="-1" {}
+                div.dialog.dialog-wide {
+                    div.dialog-top {
+                        h2 id={ (id) "-t" } { (l.name) }
+                        a.icon-btn href="#_" aria-label="Cerrar" { (icon("x")) }
+                    }
+                    form.form method="post" action={ "/chores/logs/" (l.id) } {
+                        (v.ctx())
+                        div.field {
+                            label { "¿Quién la hizo?" }
+                            (people_pick(v, &who))
+                            @if v.users.len() > 1 { p.hint { "Marca a varios si la hicisteis juntos" } }
+                        }
+                        div.field { label for={ (id) "-d" } { "Día" } input.input id={ (id) "-d" } type="date" name="day" value=(day) max=(v.today) required; }
+                        button.btn.primary.wide { "Guardar cambios" }
+                    }
+                    details.log-del {
+                        summary.btn.ghost.sm { (icon("trash-2")) "Borrar del calendario" }
+                        form method="post" action={ "/chores/logs/" (l.id) "/delete" } {
+                            (v.ctx())
+                            input type="hidden" name="day" value=(day);
+                            span { "Se quita de este día para " @if who.len() > 1 { "todos" } @else { "quien la hizo" } "." }
+                            button.btn.danger.sm { "Sí, borrar" }
                         }
                     }
                 }
@@ -333,6 +402,10 @@ pub fn render(v: &View) -> Markup {
     let mut chores: Vec<&Chore> = v.chores.iter().collect();
     chores.sort_by_key(|c| urgency(c));
     let due = chores.iter().filter(|c| matches!(status(c).0, "bad" | "warn")).count();
+    let mut done: Vec<i64> = v.logs.iter().map(|l| l.joint.unwrap_or(-l.id)).collect();
+    done.sort_unstable();
+    done.dedup();
+    let done = done.len();
     html! {
         (v.head("Tareas de casa", html! { "Quién hace qué y cuándo. Marca el círculo cuando hagas una." }))
         @if v.chores.is_empty() {
@@ -350,7 +423,9 @@ pub fn render(v: &View) -> Markup {
                         p { @match due { 0 => "Todo al día.", 1 => "1 toca hoy o va atrasada.", n => { (n) " tocan hoy o van atrasadas." } } }
                     }
                 }
-                ul.rows.chore-list { @for c in &chores { (chore_row(v, c)) } }
+                (fold("chores-more", chores.len(), ("tarea", "tareas"), html! {
+                    ul.rows.chore-list { @for c in &chores { (chore_row(v, c)) } }
+                }))
                 (new_chore(v, true))
             }
         }
@@ -363,7 +438,7 @@ pub fn render(v: &View) -> Markup {
                 }
             }
                 section.card {
-                    div.card-head { span.stat-ico { (icon("trophy")) } div { h2 { "Este mes" } p { (v.logs.len()) " tareas hechas en " (v.month_lc()) } } }
+                    div.card-head { span.stat-ico { (icon("trophy")) } div { h2 { "Este mes" } p { (done) " tareas hechas en " (v.month_lc()) } } }
                     @if !v.logs.is_empty() {
                         div.bar.shares {
                             @for (i, u) in v.users.iter().enumerate() {
@@ -401,6 +476,7 @@ pub fn render(v: &View) -> Markup {
                 (calendar(v))
                 div.cal-legend {
                     @for (i, u) in v.users.iter().enumerate() { span { span class={ "cal-key u" (i) } {} (u.name) } }
+                    @if v.logs.iter().any(|l| l.joint.is_some()) { span { span.cal-key.joint {} "En conjunto" } }
                     span { span.cal-key.plan {} "Planificada" }
                 }
             }

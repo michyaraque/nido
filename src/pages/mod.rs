@@ -76,7 +76,7 @@ pub struct Chore {
     pub icon: String,
     pub color: String,
     pub every_days: Option<i64>,
-    pub last_user: Option<i64>,
+    pub last_users: Vec<i64>, // everyone who did it the last time
     pub days_since: Option<i64>,
 }
 pub struct Log {
@@ -84,6 +84,7 @@ pub struct Log {
     pub chore_id: i64,
     pub user_id: i64,
     pub day: String,
+    pub joint: Option<i64>, // rows done together share it
     pub name: String,
     pub icon: String,
     pub color: String,
@@ -267,7 +268,9 @@ impl View {
         let today = today(c)?;
         let chores = c
             .prepare(
-                "SELECT c.id,c.name,c.icon,c.color,c.every_days,l.user_id,CAST(julianday(?1)-julianday(l.day) AS INTEGER)
+                "SELECT c.id,c.name,c.icon,c.color,c.every_days,
+                        CASE WHEN l.joint IS NULL THEN CAST(l.user_id AS TEXT) ELSE (SELECT group_concat(user_id) FROM chore_logs WHERE joint=l.joint) END,
+                        CAST(julianday(?1)-julianday(l.day) AS INTEGER)
                  FROM chores c
                  LEFT JOIN chore_logs l ON l.id=(SELECT id FROM chore_logs WHERE chore_id=c.id AND day<=?1 ORDER BY day DESC, id DESC LIMIT 1)
                  WHERE c.archived=0 ORDER BY c.id",
@@ -279,18 +282,18 @@ impl View {
                     icon: r.get(2)?,
                     color: r.get(3)?,
                     every_days: r.get(4)?,
-                    last_user: r.get(5)?,
+                    last_users: r.get::<_, Option<String>>(5)?.unwrap_or_default().split(',').filter_map(|u| u.parse().ok()).collect(),
                     days_since: r.get(6)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
         let logs = c
             .prepare(
-                "SELECT l.id,l.chore_id,l.user_id,l.day,c.name,c.icon,c.color FROM chore_logs l
+                "SELECT l.id,l.chore_id,l.user_id,l.day,l.joint,c.name,c.icon,c.color FROM chore_logs l
                  JOIN chores c ON c.id=l.chore_id WHERE substr(l.day,1,7)=?1 ORDER BY l.day, l.id",
             )?
             .query_map([&m], |r| {
-                Ok(Log { id: r.get(0)?, chore_id: r.get(1)?, user_id: r.get(2)?, day: r.get(3)?, name: r.get(4)?, icon: r.get(5)?, color: r.get(6)? })
+                Ok(Log { id: r.get(0)?, chore_id: r.get(1)?, user_id: r.get(2)?, day: r.get(3)?, joint: r.get(4)?, name: r.get(5)?, icon: r.get(6)?, color: r.get(7)? })
             })?
             .collect::<Result<_, _>>()?;
         let day = day

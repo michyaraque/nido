@@ -132,6 +132,29 @@ pub fn empty(ic: &str, title: &str, body: &str, action: Option<(&str, &str)>) ->
     }
 }
 
+/// A list that shows 4 rows on a phone and 8 on wider screens and folds the rest behind
+/// "Ver N más", the last shown rows fading out. A checkbox and its label do the folding, so it
+/// works without JavaScript. `list` must be the element whose children are the rows.
+pub fn fold(id: &str, n: usize, what: (&str, &str), list: Markup) -> Markup {
+    const PHONE: usize = 4;
+    const WIDE: usize = 8;
+    let more = |k: usize| format!("Ver {k} {} más", if k == 1 { what.0 } else { what.1 });
+    html! {
+        div class={ "list-fold" @if n <= WIDE { " few" } } {
+            @if n > PHONE { input.list-fold-in type="checkbox" id=(id); }
+            (list)
+            @if n > PHONE {
+                label.list-fold-btn for=(id) {
+                    span.list-fold-m { (more(n - PHONE)) }
+                    @if n > WIDE { span.list-fold-d { (more(n - WIDE)) } }
+                    span.list-fold-less { "Ver menos" }
+                    (icon("chevron-down"))
+                }
+            }
+        }
+    }
+}
+
 pub fn stat(ic: &str, label: &str, value: Markup, foot: Markup) -> Markup {
     html! {
         div.card.stat {

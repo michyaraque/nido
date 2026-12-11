@@ -98,12 +98,13 @@ CREATE TABLE IF NOT EXISTS chores (
   created    TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
--- Who did which chore, and on which day.
+-- Who did which chore, and on which day. A chore done together is one row per person.
 CREATE TABLE IF NOT EXISTS chore_logs (
   id       INTEGER PRIMARY KEY,
   chore_id INTEGER NOT NULL REFERENCES chores(id) ON DELETE CASCADE,
   user_id  INTEGER NOT NULL REFERENCES users(id),
   day      TEXT NOT NULL,                       -- 'YYYY-MM-DD'
+  joint    INTEGER,                             -- done together: the lowest id of the group's rows (NULL = alone)
   created  TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 CREATE INDEX IF NOT EXISTS chore_logs_day ON chore_logs(day);

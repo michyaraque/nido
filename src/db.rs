@@ -31,6 +31,8 @@ pub fn migrate(c: &Connection) {
     add_column(c, "users", "carry", "INTEGER NOT NULL DEFAULT 0"); // add up what is left from month to month
     add_column(c, "users", "carry_since", "TEXT");
     add_column(c, "users", "carry_start", "INTEGER NOT NULL DEFAULT 0"); // cents I had when carrying started // % of shared bills, for the "custom" split
+    add_column(c, "chore_logs", "joint", "INTEGER");
+    c.execute("CREATE INDEX IF NOT EXISTS chore_logs_joint ON chore_logs(joint) WHERE joint IS NOT NULL", []).expect("migration");
     hash_sessions(c);
 }
 

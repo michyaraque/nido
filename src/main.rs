@@ -167,6 +167,7 @@ async fn main() {
         .route("/chores/{id}", post(update_chore))
         .route("/chores/{id}/archive", post(archive_chore))
         .route("/chores/{id}/log", post(log_chore))
+        .route("/chores/logs/{id}", post(update_log))
         .route("/chores/logs/{id}/delete", post(delete_log))
         .route("/chores/{id}/plan", post(plan_chore))
         .route("/plans/{id}/take", post(take_plan))
